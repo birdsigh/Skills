@@ -9,7 +9,7 @@ import re
 
 IPV4_CANDIDATE = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9]|\.[0-9])")
 IPV6_CANDIDATE = re.compile(
-    r"(?<![0-9A-Fa-f:.])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:.])"
+    r"(?<![0-9A-Fa-f:.])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:]|\.[0-9])"
 )
 CSS_PSEUDO_ELEMENT = re.compile(
     r"::(?:after|backdrop|before|cue|cue-region|file-selector-button|first-letter|first-line|"
@@ -17,15 +17,42 @@ CSS_PSEUDO_ELEMENT = re.compile(
     r"(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
+HEX_GROUPS = r"[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*"
+ADDRESS_END = r"(?![A-Za-z0-9_]|\.[0-9]|:[0-9A-Fa-f])"
+LEADING_COLON_ADDRESS = r"""(?:(?<=[=\s\[(,;<])|(?<==["']))::""" + HEX_GROUPS + ADDRESS_END
+# An address or CIDR prefix inside workflow-command parameters, so that its own "::" is not taken
+# for the closing delimiter. Decimal location values such as "line=1" are excluded: the "::" that
+# follows them is always the delimiter.
+WORKFLOW_PARAMETER_ADDRESS = (
+    r"(?:(?<![A-Za-z0-9_:.])"
+    r"(?!(?:(?<=\bline=)|(?<=\bendLine=)|(?<=\bcol=)|(?<=\bendColumn=))[0-9]+::)"
+    r"(?:" + HEX_GROUPS + r"::" + HEX_GROUPS + ADDRESS_END
+    + r"|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}" + ADDRESS_END
+    + r"|" + HEX_GROUPS + r"::(?=/[0-9]))"
+    r"|" + LEADING_COLON_ADDRESS + r")"
+)
+LEADING_COLON_ADDRESS_START = re.compile(LEADING_COLON_ADDRESS)
+WORKFLOW_COMMAND = re.compile(
+    r"(?<![0-9A-Fa-f:.])(?P<open>::(?:add-mask|add-matcher|add-path|debug|echo|endgroup|error|group|"
+    r"notice|remove-matcher|save-state|set-env|set-output|stop-commands|warning))"
+    r"(?:[ \t]+(?:[A-Za-z][A-Za-z0-9_-]*=(?:"
+    + WORKFLOW_PARAMETER_ADDRESS
+    + r"|(?!" + WORKFLOW_PARAMETER_ADDRESS + r")(?:[^:\r\n]|:(?![0-9A-Fa-f]{0,4}:)))*)?)?"
+    r"(?P<close>::)",
+    re.IGNORECASE,
+)
 DOCUMENTATION_NETWORKS = tuple(
     ipaddress.ip_network(cidr)
     for cidr in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")
 )
+# Version context must be on the same line as the value: "$" would also match before a final newline,
+# and "\s" would cross one.
 VERSION_CONTEXT = re.compile(
-    r"(?:\b(?:v|ver|version|versions|rev|release|tag)\s*[:=]?\s*|[A-Za-z_]|==|>=|<=|~=|\^|~|@)$"
+    r"(?:\b(?:v|ver|version|versions|rev|release|tag)[^\S\r\n]*[:=]?[^\S\r\n]*"
+    r"|[A-Za-z_]|==|>=|<=|~=|\^|~|@)\Z"
 )
 BROWSER_UA_VERSION_CONTEXT = re.compile(
-    r"\b(?:Chrome|Chromium|CriOS|Edg|EdgA|EdgiOS|Firefox|FxiOS|OPR|Version)/$",
+    r"\b(?:Chrome|Chromium|CriOS|Edg|EdgA|EdgiOS|Firefox|FxiOS|OPR|Version)/\Z",
     re.IGNORECASE,
 )
 VERSION_SUFFIX = re.compile(r"[-+][A-Za-z][0-9A-Za-z.]*")
@@ -111,6 +138,23 @@ def css_pseudo_element(match: re.Match[str]) -> bool:
     return bool(CSS_PSEUDO_ELEMENT.match(match.string, match.start()))
 
 
+def mask_workflow_commands(text: str) -> str:
+    """Blank GitHub workflow-command names and delimiters, preserving every offset.
+
+    Parameters and messages stay in place so they are still scanned. The filler must not be a
+    word character, whitespace, or address character, any of which could affect later matching.
+    """
+
+    def mask(match: re.Match[str]) -> str:
+        # With no later delimiter, the pattern falls back to the "::" that starts an address.
+        if LEADING_COLON_ADDRESS_START.match(text, match.start("close")):
+            return match.group()
+        opening, closing = match.group("open"), match.group("close")
+        return "|" * len(opening) + match.group()[len(opening) : -len(closing)] + "|" * len(closing)
+
+    return WORKFLOW_COMMAND.sub(mask, text)
+
+
 def high_entropy(value: str) -> bool:
     """Identify long token-like values without treating identifiers as credentials."""
     if len(value) < 24 or any(character.isspace() for character in value):
@@ -160,12 +204,22 @@ def blocking_ip(match: re.Match[str]) -> bool:
     return not local_ip(address) and not version_literal(match) and not css_pseudo_element(match)
 
 
+def blocking_ipv6_matches(text: str) -> list[re.Match[str]]:
+    """Return blocking matches whose offsets are valid in the original text."""
+    return [
+        match
+        for match in IPV6_CANDIDATE.finditer(mask_workflow_commands(text))
+        if blocking_ip(match)
+    ]
+
+
 def text_findings(text: str) -> set[tuple[str, int]]:
     matches: set[tuple[str, int]] = set()
-    for category, pattern in (("IPv4 address", IPV4_CANDIDATE), ("IPv6 address", IPV6_CANDIDATE)):
-        for match in pattern.finditer(text):
-            if blocking_ip(match):
-                matches.add((category, line_number(text, match.start())))
+    for match in IPV4_CANDIDATE.finditer(text):
+        if blocking_ip(match):
+            matches.add(("IPv4 address", line_number(text, match.start())))
+    for match in blocking_ipv6_matches(text):
+        matches.add(("IPv6 address", line_number(text, match.start())))
 
     for category, pattern in SECRET_PATTERNS:
         for match in pattern.finditer(text):
@@ -187,12 +241,12 @@ def path_findings(path: str) -> set[tuple[str, int]]:
 
 
 def redact(text: str) -> str:
-    redacted = text
-    for pattern in (IPV4_CANDIDATE, IPV6_CANDIDATE):
-        redacted = pattern.sub(
-            lambda match: "[REDACTED]" if blocking_ip(match) else match.group(),
-            redacted,
-        )
+    redacted = IPV4_CANDIDATE.sub(
+        lambda match: "[REDACTED]" if blocking_ip(match) else match.group(),
+        text,
+    )
+    for match in reversed(blocking_ipv6_matches(redacted)):
+        redacted = redacted[: match.start()] + "[REDACTED]" + redacted[match.end() :]
     for _category, pattern in SECRET_PATTERNS:
         redacted = pattern.sub("[REDACTED]", redacted)
     for match in reversed(list(QUOTED_CREDENTIAL_ASSIGNMENT.finditer(redacted))):

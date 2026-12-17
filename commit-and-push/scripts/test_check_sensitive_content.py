@@ -73,6 +73,17 @@ class ScannerRepository(unittest.TestCase):
                 self.assertIn(category, result.stderr)
                 (self.repo / name).unlink()
 
+    def test_workflow_commands_are_allowed_but_their_content_is_scanned(self):
+        path = ".github/workflows/check.yml"
+        command = 'echo "::error::$url answered $status"\n'
+        self.write(path, command.encode())
+        result = self.scan("--worktree")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.write(path, f"{command}echo '::error::{PUBLIC_V6}'\n".encode())
+        result = self.scan("--worktree")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{path}:2: IPv6 address", result.stderr)
+
     def test_amber_style_png_and_jpeg_binary_noise_is_allowed(self):
         fixtures = (
             ("marketing/example.png", b"\x89PNG\r\n\x1a\n\x00" + PUBLIC_V6.encode()),
